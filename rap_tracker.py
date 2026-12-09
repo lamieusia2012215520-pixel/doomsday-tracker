@@ -253,7 +253,7 @@ class Galaxy:
         ctx = self.browser.new_context(locale="vi-VN", timezone_id="Asia/Ho_Chi_Minh")
         try:
             page = ctx.new_page()
-            with page.expect_response(lambda r: "/api/v2/mobile/sessions2" in r.url,
+            with page.expect_response(lambda r: "/api/v2/mobile/sessions2" in r.url and r.status == 200,
                                       timeout=60000) as info:
                 page.goto(GALAXY_PAGE, wait_until="domcontentloaded", timeout=60000)
             return info.value.json()["data"]["result"]
@@ -304,7 +304,10 @@ def run_once(cfg, state, gx, which=("CGV", "Galaxy")) -> None:
                 push(cfg, title, body, url, level)
             snap = state.get("cgv_snap" if name == "CGV" else "galaxy_snap", {})
             if not alerts:
-                log(f"{name}: không đổi ({len(snap)} suất đang theo dõi)")
+                extra = (f", đọc được {state.get('galaxy_total', 0)} suất toàn hệ thống Galaxy"
+                         if name == "Galaxy" else
+                         f", cổng đặt vé {'ĐÃ MỞ' if state.get('cgv_open') else 'chưa mở'}")
+                log(f"{name}: không đổi ({len(snap)} suất Doomsday{extra})")
             state.setdefault("errors", {})[name] = 0
             state.setdefault("last_ok", {})[name] = now_vn().isoformat(timespec="seconds")
         except Exception as e:
@@ -371,8 +374,21 @@ def main():
             run_once(cfg, state, gx, which)
             return
         deadline = time.time() + args.hours * 3600 if args.hours else None
+        first = True
         while deadline is None or time.time() < deadline:
             t0 = time.time()
+            if first and not state.get("started_notice"):
+                run_once(cfg, state, gx, which)
+                g = state.get("errors", {})
+                state["started_notice"] = True
+                push(cfg, "✅ Tracker Doomsday đã bật trên cloud",
+                     "Theo dõi Galaxy Sala + CGV Vạn Hạnh ~1 phút/lần, kể cả khi máy tính tắt.\n"
+                     f"Galaxy: {'OK' if not g.get('Galaxy') else 'đang lỗi'} · "
+                     f"CGV: {'OK' if not g.get('CGV') else 'đang lỗi'}", level="normal")
+                first = False
+                time.sleep(max(5, cfg["interval_seconds"] - (time.time() - t0)))
+                continue
+            first = False
             run_once(cfg, state, gx, which)
             heartbeat(cfg, state)
             time.sleep(max(5, cfg["interval_seconds"] - (time.time() - t0)))

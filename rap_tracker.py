@@ -323,17 +323,17 @@ def run_once(cfg, state, gx, which=("CGV", "Galaxy")) -> None:
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def heartbeat(cfg, state) -> None:
+def heartbeat(cfg, state, which=("CGV", "Galaxy")) -> None:
     """Mỗi sáng 9h gửi 1 tin nhẹ để bạn biết tracker vẫn sống."""
     t = now_vn()
     if t.hour < 9 or state.get("heartbeat") == t.date().isoformat():
         return
     state["heartbeat"] = t.date().isoformat()
     g, c = len(state.get("galaxy_snap", {})), len(state.get("cgv_snap", {}))
-    push(cfg, "✅ Tracker Doomsday vẫn đang chạy",
-         f"Galaxy Sala: {g} suất Doomsday. CGV Vạn Hạnh: "
-         f"{'đã mở bán, ' + str(c) + ' suất' if state.get('cgv_open') else 'chưa mở bán'}.",
-         level="low")
+    body = f"Galaxy Sala: {g} suất Doomsday."
+    if "CGV" in which:
+        body += f" CGV Vạn Hạnh: {'đã mở bán, ' + str(c) + ' suất' if state.get('cgv_open') else 'chưa mở bán'}."
+    push(cfg, "✅ Tracker Doomsday vẫn đang chạy", body, level="low")
 
 
 def main():
@@ -390,7 +390,7 @@ def main():
                 continue
             first = False
             run_once(cfg, state, gx, which)
-            heartbeat(cfg, state)
+            heartbeat(cfg, state, which)
             time.sleep(max(5, cfg["interval_seconds"] - (time.time() - t0)))
     except KeyboardInterrupt:
         log("Đã dừng.")

@@ -1,0 +1,8 @@
+rap_config.json
+rap_state.json
+seen_showtimes.json
+doomsday_showtimes.md
+*.log
+tmp/
+state/
+__pycache__/

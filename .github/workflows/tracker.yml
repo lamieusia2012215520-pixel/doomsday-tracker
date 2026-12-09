@@ -1,0 +1,55 @@
+name: Doomsday tracker
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"     # luôn có 1 lượt chờ sẵn -> lượt trước hết là lượt sau chạy ngay
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Chạy thử với phim đang chiếu (không gửi thông báo)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tracker
+  cancel-in-progress: false
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      BARK_KEY: ${{ secrets.BARK_KEY }}
+      STATE_FILE: state/rap_state.json
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cài trình duyệt
+        run: |
+          pip install playwright==1.65.*
+          python -m playwright install --with-deps chromium
+      - name: Lấy trạng thái lượt trước
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - name: Thử với phim đang chiếu
+        if: ${{ inputs.test }}
+        run: |
+          python rap_tracker.py --once --dry-run --movie "dune" --cgv-url https://www.cgv.vn/default/hunger-game-sunrise-reaping.html
+      - name: Theo dõi liên tục ~5h45
+        if: ${{ !inputs.test }}
+        run: |
+          mkdir -p state
+          python rap_tracker.py --hours 5.75
+      - name: Lưu trạng thái
+        if: ${{ always() && !inputs.test }}
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}

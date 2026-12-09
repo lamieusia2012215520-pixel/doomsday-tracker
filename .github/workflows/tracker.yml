@@ -33,10 +33,10 @@ jobs:
           path: state
           key: state-${{ github.run_id }}
           restore-keys: state-
-      - name: Theo dõi Doomsday liên tục ~5h45 (Galaxy Sala)
+      - name: Theo dõi Doomsday liên tục ~5h45 (Galaxy Sala + CGV Vạn Hạnh qua MoMo)
         run: |
           mkdir -p state
-          python rap_tracker.py --hours 5.75 --only Galaxy   # CGV không cho máy chủ nước ngoài truy cập (timeout)
+          python rap_tracker.py --hours 5.75 --only Galaxy CGVMoMo   # CGV chặn máy chủ nước ngoài -> đọc lịch CGV qua MoMo
       - name: Lưu trạng thái
         if: always()
         uses: actions/cache/save@v4

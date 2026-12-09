@@ -231,6 +231,190 @@ def check_cgv(cfg: dict, state: dict) -> list[tuple]:
     return alerts
 
 
+# ----------------------------------------------------- CGV qua Moveek (cloud) ---
+# CGV chặn máy chủ nước ngoài. Moveek là đối tác bán vé của CGV, trang công khai của họ
+# hiển thị lại lịch CGV và đọc được từ cloud. Giờ/ngày chính xác; nhãn định dạng có thể lệch
+# (vd Moveek ghi "2D" cho suất IMAX).
+MOVEEK = "https://moveek.com"
+MOVEEK_SUAT = re.compile(
+    r'<a href="(/dat-ve/[^"]+)"[^>]*?data-reference="([^"]+)"[^>]*?data-starts-at="(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})'
+    r'[^>]*?data-format="([^"]*)".*?<span class="sr-only">,\s*([^,<]*)', re.S)
+
+
+def moveek_page(path: str) -> str:
+    return cgv.http(MOVEEK + path)
+
+
+def moveek_parse(html_text: str, movie_re: re.Pattern) -> dict:
+    """{reference: {date,time,fmt,url}} cho các suất của phim khớp movie_re."""
+    out = {}
+    for block in re.split(r"<details\b", html_text)[1:]:
+        m = re.search(r'href="/phim/([^"/]+)/?"[^>]*>\s*([^<]*)<', block)
+        if not m or not movie_re.search(f"{m.group(1)} {m.group(2)}"):
+            continue
+        for url, ref, d, t, fcode, label in MOVEEK_SUAT.findall(block):
+            out[ref] = {"date": d, "time": t, "fmt": label.strip() or fcode, "url": MOVEEK + url}
+    return out
+
+
+def check_cgv_moveek(cfg: dict, state: dict) -> list[tuple]:
+    alerts = []
+    movie_re = re.compile(cfg["movie_regex"], re.I)
+    slug = cfg.get("moveek_cgv_slug", "cgv-su-van-hanh")
+    today = now_vn().date().isoformat()
+    first = moveek_page(f"/rap/{slug}")
+    if "data-starts-at" not in first:
+        raise RuntimeError("Moveek trả trang không có suất chiếu nào — có thể trang đổi cấu trúc")
+    dates = sorted(set(re.findall(r'href="\?date=(\d{4}-\d{2}-\d{2})"', first)) | {today})
+    known = set(state.get("mv_dates", []))
+    new_dates = [d for d in dates if d not in known]
+    # mỗi lượt: hôm nay (đã có) + ngày mới xuất hiện + xoay vòng 3 ngày còn lại -> nhẹ cho Moveek
+    rest = [d for d in dates if d != today and d not in new_dates]
+    k = state["mv_runs"] = state.get("mv_runs", 0) + 1
+    rot = [rest[(k * 3 + i) % len(rest)] for i in range(min(3, len(rest)))] if rest else []
+    fetched = {today: first}
+    for d in dict.fromkeys(new_dates + rot):
+        if d != today:
+            fetched[d] = moveek_page(f"/rap/{slug}?date={d}")
+            time.sleep(0.5)
+    old = state.get("cgvmv_snap", {})
+    snap = {k2: v for k2, v in old.items() if v["date"] not in fetched}
+    for d, page in fetched.items():
+        for ref, s in moveek_parse(page, movie_re).items():
+            if s["date"] == d:
+                snap[ref] = s
+    state["mv_dates"] = [d for d in dates if d >= today]
+    if snap and not state.get("cgvmv_open"):
+        state["cgvmv_open"] = True
+        first_s = min(snap.values(), key=lambda s: (s["date"], s["time"]))
+        alerts.append(("🚨 CGV VẠN HẠNH ĐÃ CÓ SUẤT DOOMSDAY!",
+                       "Moveek (đối tác bán vé của CGV) vừa hiện suất Doomsday ở CGV Vạn Hạnh. Vào đặt ngay!",
+                       first_s["url"], "urgent"))
+    ch = diff({k2: v for k2, v in old.items()}, snap, today)
+    if ch["added"] or ch["removed"]:
+        link = min(ch["added"].values(), key=lambda s: (s["date"], s["time"]))["url"] if ch["added"] \
+            else cfg["cgv_movie_url"]
+        alerts.append(("🎬 " + title_for("CGV Vạn Hạnh", ch), describe(ch), link,
+                       "urgent" if ch["added"] else "normal"))
+    state["cgvmv_snap"] = snap
+    return alerts
+
+
+# ------------------------------------------------------- CGV qua MoMo (cloud) ---
+# MoMo bán vé CGV, hiện 14 ngày tới, có số ghế trống & mã suất trùng với CGV. Trang MoMo tự gọi API
+# (có mã ký riêng) nên ta mở trang bằng trình duyệt thật và bấm như người dùng:
+# vị trí = Vạn Hạnh Mall -> "Gần bạn" -> lọc "CGV" -> CGV Sư Vạn Hạnh luôn đứng đầu -> bấm từng ngày.
+MOMO_FILM_URL = "https://www.momo.vn/cinema/avengers-doomsday-24853"
+VAN_HANH_GPS = {"latitude": 10.7706, "longitude": 106.6696}
+
+
+def momo_fetch(gx: "Galaxy", url: str, from_date: str, title_word: str = "avengers") -> tuple[list | None, dict]:
+    """Trả (danh sách ngày MoMo có, {ngày: dữ liệu JSON}). (None, {}) nếu trang chưa có mục Lịch chiếu."""
+    gx._ensure()
+    ctx = gx.browser.new_context(locale="vi-VN", timezone_id="Asia/Ho_Chi_Minh",
+                                 geolocation=VAN_HANH_GPS, permissions=["geolocation"])
+    got: list[tuple[dict, dict]] = []
+
+    def on_resp(r):
+        if "film/session" in r.url and r.request.method == "POST":
+            try:
+                got.append((json.loads(r.request.post_data or "{}"), r.json()))
+            except Exception:
+                pass
+
+    def wait_for(pred, timeout_ms=20000):
+        for _ in range(timeout_ms // 250):
+            for req, data in reversed(got):
+                if pred(req):
+                    return data
+            page.wait_for_timeout(250)
+        raise RuntimeError("MoMo không trả dữ liệu lịch chiếu kịp")
+
+    try:
+        page = ctx.new_page()
+        page.on("response", on_resp)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector("h1", timeout=30000)
+        if title_word not in (page.title() + page.inner_text("h1")).lower():
+            raise RuntimeError("Trang MoMo không phải trang phim Doomsday — có thể đổi địa chỉ")
+        sec = page.locator("#phimLichChieu")
+        try:
+            sec.wait_for(timeout=8000)
+        except Exception:
+            return None, {}
+        sec.scroll_into_view_if_needed(timeout=15000)
+        wait_for(lambda q: True, 30000)
+        sec.get_by_text("Gần bạn", exact=True).first.click(timeout=15000)
+        wait_for(lambda q: q.get("Lat"))
+        sec.get_by_text("CGV", exact=True).first.click(timeout=15000)
+        first = wait_for(lambda q: q.get("Lat") and q.get("Cineplex") == 6)
+        days = [d[:10] for d in (first.get("Data") or {}).get("ShowTimes") or []]
+        out = {}
+        if days:
+            out[days[0]] = first   # ngày đang chọn mặc định = ngày đầu
+        slides = sec.locator(".swiper-slide div.cursor-pointer")
+        texts = [t.replace("\n", " ").strip() for t in slides.all_inner_texts()]
+        for d in days:
+            if d < from_date or d in out:
+                continue
+            day_no = str(int(d[8:10]))
+            idx = next((i for i, t in enumerate(texts)
+                        if re.fullmatch(rf"(hôm nay|thứ \d|chủ nhật)\s*{day_no}", t, re.I)), None)
+            if idx is None:
+                continue
+            slides.nth(idx).dispatch_event("click")
+            out[d] = wait_for(lambda q, d=d: q.get("Date") == d and q.get("Cineplex") == 6 and q.get("Lat"))
+            page.wait_for_timeout(400)
+        return days, out
+    finally:
+        ctx.close()
+
+
+def check_cgv_momo(cfg: dict, state: dict, gx: "Galaxy") -> list[tuple]:
+    alerts = []
+    today = now_vn().date().isoformat()
+    keys = [cgv.fold(k) for k in cfg["cgv_site_keywords"]]
+    days, data = momo_fetch(gx, cfg.get("momo_film_url", MOMO_FILM_URL), cfg.get("momo_from", "2026-12-15"),
+                            cfg.get("momo_title_word", "avengers"))
+    state["momo_has_schedule"] = days is not None
+    if days is None:
+        return alerts   # MoMo chưa mở mục Lịch chiếu cho Doomsday
+    old = state.get("cgvmomo_snap", {})
+    snap = {k: v for k, v in old.items() if v["date"] not in data}
+    for d, js in data.items():
+        for cin in ((js.get("Data") or {}).get("Cinemas") or {}).get("Items") or []:
+            if not any(k in cgv.fold(cin.get("Name", "")) for k in keys):
+                continue
+            for vc in cin.get("VersionsCaptions") or []:
+                for s in vc.get("ShowTimes") or []:
+                    st = s.get("ShowTime", "")
+                    if st[:10] != d:
+                        continue
+                    snap[str(s["Id"])] = {"date": d, "time": st[11:16], "fmt": s.get("ScreenName") or "?",
+                                          "seats": f"{s.get('RemainingSeats')}/{s.get('TotalSeats')}",
+                                          "url": "https://www.momo.vn" + (s.get("ShowTimeLink") or "")}
+    if not state.get("momo_open_notified"):
+        state["momo_open_notified"] = True
+        alerts.append(("🚨 MoMo ĐÃ MỞ LỊCH CHIẾU DOOMSDAY!",
+                       "MoMo vừa hiện mục Lịch chiếu cho Avengers: Doomsday. "
+                       + (f"CGV Vạn Hạnh đã có {len(snap)} suất." if snap else "CGV Vạn Hạnh chưa có suất — đang theo dõi tiếp."),
+                       MOMO_FILM_URL, "urgent"))
+    ch = diff(old, snap, today)
+    if ch["added"] or ch["removed"]:
+        body = describe(ch)
+        if ch["added"]:
+            seats = "; ".join(f"{ddmm(v['date'])} {v['time']} còn {v['seats']}"
+                              for v in sorted(ch["added"].values(), key=lambda v: (v["date"], v["time"]))[:6])
+            body += "\n💺 Ghế trống: " + seats
+        link = min(ch["added"].values(), key=lambda s: (s["date"], s["time"]))["url"] if ch["added"] \
+            else MOMO_FILM_URL
+        alerts.append(("🎬 " + title_for("CGV Vạn Hạnh", ch), body, link,
+                       "urgent" if ch["added"] else "normal"))
+    state["cgvmomo_snap"] = snap
+    state["momo_days"] = [d for d in days if d >= today]
+    return alerts
+
+
 # ---------------------------------------------------------------- Galaxy ----
 class Galaxy:
     """Mở trang lịch chiếu Galaxy bằng trình duyệt ẩn, đọc dữ liệu suất chiếu trang tự tải về."""
@@ -296,17 +480,24 @@ def check_galaxy(cfg: dict, state: dict, gx: Galaxy) -> list[tuple]:
 
 # ------------------------------------------------------------------- main ---
 def run_once(cfg, state, gx, which=("CGV", "Galaxy")) -> None:
-    checks = {"CGV": lambda: check_cgv(cfg, state), "Galaxy": lambda: check_galaxy(cfg, state, gx)}
+    checks = {"CGV": lambda: check_cgv(cfg, state), "Galaxy": lambda: check_galaxy(cfg, state, gx),
+              "CGVMoveek": lambda: check_cgv_moveek(cfg, state),
+              "CGVMoMo": lambda: check_cgv_momo(cfg, state, gx)}
     for name in which:
         try:
             alerts = checks[name]()
             for title, body, url, level in alerts:
                 push(cfg, title, body, url, level)
-            snap = state.get("cgv_snap" if name == "CGV" else "galaxy_snap", {})
+            snap = state.get({"CGV": "cgv_snap", "Galaxy": "galaxy_snap", "CGVMoveek": "cgvmv_snap",
+                              "CGVMoMo": "cgvmomo_snap"}[name], {})
             if not alerts:
-                extra = (f", đọc được {state.get('galaxy_total', 0)} suất toàn hệ thống Galaxy"
-                         if name == "Galaxy" else
-                         f", cổng đặt vé {'ĐÃ MỞ' if state.get('cgv_open') else 'chưa mở'}")
+                extra = {"Galaxy": f", đọc được {state.get('galaxy_total', 0)} suất toàn hệ thống Galaxy",
+                         "CGV": f", cổng đặt vé {'ĐÃ MỞ' if state.get('cgv_open') else 'chưa mở'}",
+                         "CGVMoveek": f", Moveek có lịch các ngày {', '.join(ddmm(d) for d in state.get('mv_dates', []))}",
+                         "CGVMoMo": (f", MoMo có lịch tới {ddmm(state['momo_days'][-1])}"
+                                     if state.get("momo_has_schedule") and state.get("momo_days")
+                                     else ", MoMo chưa mở mục Lịch chiếu cho Doomsday"),
+                         }[name]
                 log(f"{name}: không đổi ({len(snap)} suất Doomsday{extra})")
             state.setdefault("errors", {})[name] = 0
             state.setdefault("last_ok", {})[name] = now_vn().isoformat(timespec="seconds")
@@ -317,7 +508,7 @@ def run_once(cfg, state, gx, which=("CGV", "Galaxy")) -> None:
             if n in (5, 60) or n % 720 == 0:  # lỗi liên tục ~5 phút / ~1 giờ / mỗi 12 giờ -> báo để bạn biết
                 push(cfg, f"⚠️ Tracker: {name} đang lỗi", f"Lỗi liên tục {n} lần: {str(e)[:250]}",
                      level="normal")
-            if name == "Galaxy":
+            if name in ("Galaxy", "CGVMoMo"):
                 gx.close()
     if not DRY_RUN:
         STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -333,6 +524,11 @@ def heartbeat(cfg, state, which=("CGV", "Galaxy")) -> None:
     body = f"Galaxy Sala: {g} suất Doomsday."
     if "CGV" in which:
         body += f" CGV Vạn Hạnh: {'đã mở bán, ' + str(c) + ' suất' if state.get('cgv_open') else 'chưa mở bán'}."
+    if "CGVMoMo" in which:
+        body += (f" CGV Vạn Hạnh (qua MoMo): {len(state.get('cgvmomo_snap', {}))} suất Doomsday."
+                 if state.get("momo_has_schedule") else " CGV Vạn Hạnh (qua MoMo): chưa mở bán.")
+    if "CGVMoveek" in which:
+        body += f" CGV Vạn Hạnh (qua Moveek): {len(state.get('cgvmv_snap', {}))} suất Doomsday."
     push(cfg, "✅ Tracker Doomsday vẫn đang chạy", body, level="low")
 
 
@@ -349,7 +545,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="chỉ in ra, không gửi, không lưu trạng thái")
     ap.add_argument("--movie", help="regex tên phim (để thử với phim khác)")
     ap.add_argument("--cgv-url", help="URL trang phim CGV (để thử với phim khác)")
-    ap.add_argument("--only", choices=["CGV", "Galaxy"])
+    ap.add_argument("--only", nargs="+", choices=["CGV", "Galaxy", "CGVMoveek", "CGVMoMo"])
     args = ap.parse_args()
 
     cfg = load_config()
@@ -367,7 +563,7 @@ def main():
              cfg["galaxy_book_url"])
         return
 
-    which = (args.only,) if args.only else ("CGV", "Galaxy")
+    which = tuple(args.only) if args.only else ("CGV", "Galaxy")
     gx = Galaxy()
     try:
         if args.once:
@@ -377,14 +573,17 @@ def main():
         first = True
         while deadline is None or time.time() < deadline:
             t0 = time.time()
-            if first and not state.get("started_notice"):
+            notice_key = "started_notice:" + ",".join(which)   # báo lại khi đổi nguồn theo dõi
+            if first and not state.get(notice_key):
                 run_once(cfg, state, gx, which)
                 g = state.get("errors", {})
-                state["started_notice"] = True
-                push(cfg, "✅ Tracker Doomsday đã bật trên cloud",
-                     "Theo dõi Galaxy Sala + CGV Vạn Hạnh ~1 phút/lần, kể cả khi máy tính tắt.\n"
-                     f"Galaxy: {'OK' if not g.get('Galaxy') else 'đang lỗi'} · "
-                     f"CGV: {'OK' if not g.get('CGV') else 'đang lỗi'}", level="normal")
+                state[notice_key] = True
+                names = {"Galaxy": "Galaxy Sala", "CGV": "CGV Vạn Hạnh", "CGVMoveek": "CGV Vạn Hạnh (qua Moveek)",
+                         "CGVMoMo": "CGV Vạn Hạnh (qua MoMo)"}
+                push(cfg, "✅ Tracker Doomsday đã bật",
+                     "Theo dõi ~1 phút/lần, kể cả khi máy tính tắt:\n" +
+                     "\n".join(f"• {names[n]}: {'OK' if not g.get(n) else 'đang lỗi'}" for n in which),
+                     level="normal")
                 first = False
                 time.sleep(max(5, cfg["interval_seconds"] - (time.time() - t0)))
                 continue

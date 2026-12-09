@@ -183,34 +183,34 @@ def title_for(cinema: str, ch: dict) -> str:
 # ------------------------------------------------------------------- CGV ----
 def snapshot_cgv(cfg: dict, state: dict) -> tuple[dict | None, str]:
     """Trả (snapshot, link đặt vé). snapshot=None nếu CGV chưa mở cổng bán vé."""
-    codes = cgv.find_movie_codes([cfg["cgv_movie_url"]], cgv.TITLE_REGEX)
+    state["cgv_runs"] = state.get("cgv_runs", 0) + 1
+    # trang danh sách phim chỉ quét 15 phút/lần cho nhẹ (tránh CGV chặn bot)
+    codes = cgv.find_movie_codes([cfg["cgv_movie_url"]], cgv.TITLE_REGEX,
+                                 scan_listings=state["cgv_runs"] % 15 == 1)
     if cfg["cgv_movie_url"] not in cgv.MOVIE_URLS:   # chế độ thử với phim khác
         codes = {c: t for c, t in codes.items() if t != "AVENGERS: NGÀY TẬN THẾ"}
     if not codes:
         return None, cfg["cgv_movie_url"]
     keys = [cgv.fold(k) for k in cfg["cgv_site_keywords"]]
     today = now_vn().date()
-    snap, link, failed_days = {}, cfg["cgv_movie_url"], 0
+    old = state.get("cgv_snap", {})
+    last = max([dt.date.fromisoformat(v["date"]) for v in old.values()] + [today])
+    end = min(max(dt.date(2026, 12, 24), last + dt.timedelta(days=3)), today + dt.timedelta(days=30))
+    days = [today + dt.timedelta(days=i) for i in range((end - today).days + 1)]
+    per = 8  # mỗi lượt quét tối đa 8 ngày, xoay vòng -> nhẹ, tránh bị CGV chặn bot
+    g = state["cgv_runs"] % max(1, -(-len(days) // per))
+    batch = {d.isoformat() for d in days[g * per:(g + 1) * per]}
+    snap = {k: v for k, v in old.items() if v["date"] not in batch}  # giữ ngày không quét lượt này
+    link = cfg["cgv_movie_url"]
     for code in codes:
-        empty_streak = 0
-        for i in range(cfg["cgv_scan_days"]):
-            day = today + dt.timedelta(days=i)
-            try:
-                shows = cgv.fetch_schedule(code, day)
-            except Exception:
-                failed_days += 1
-                continue
-            empty_streak = 0 if shows else empty_streak + 1
+        for d in sorted(batch):
+            shows = cgv.fetch_schedule(code, dt.date.fromisoformat(d))  # lỗi -> bỏ cả lượt
             for s in shows:
                 if any(k in cgv.fold(s.site) for k in keys):
                     snap[s.key] = {"date": s.date, "time": s.time, "fmt": s.fmt or s.hall}
                     if link == cfg["cgv_movie_url"]:
                         link = s.url
-            if empty_streak >= 10 and i > 20:
-                break
-            time.sleep(0.2)
-    if failed_days:
-        raise RuntimeError(f"CGV lỗi mạng {failed_days} ngày, bỏ qua lượt này để tránh báo sai")
+            time.sleep(0.5)
     return snap, link
 
 
@@ -311,7 +311,7 @@ def run_once(cfg, state, gx, which=("CGV", "Galaxy")) -> None:
             n = state.setdefault("errors", {}).get(name, 0) + 1
             state["errors"][name] = n
             log(f"! {name} lỗi lần {n}: {e}")
-            if n in (15, 120):  # lỗi liên tục ~15 phút / ~2 giờ -> báo để bạn biết
+            if n in (5, 60) or n % 720 == 0:  # lỗi liên tục ~5 phút / ~1 giờ / mỗi 12 giờ -> báo để bạn biết
                 push(cfg, f"⚠️ Tracker: {name} đang lỗi", f"Lỗi liên tục {n} lần: {str(e)[:250]}",
                      level="normal")
             if name == "Galaxy":

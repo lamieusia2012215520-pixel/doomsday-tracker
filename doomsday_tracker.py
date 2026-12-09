@@ -72,6 +72,15 @@ def fold(text: str) -> str:
 
 
 # ------------------------------------------------------------------- HTTP --
+class BlockedError(RuntimeError):
+    pass
+
+
+def is_blocked(text: str) -> bool:
+    head = text[:4000]
+    return ("TSPD" in head or "bobcmn" in head or "testing whether you are a human" in text[:20000])
+
+
 def http(url: str, data: dict | None = None, timeout: int = 20) -> str:
     body = urllib.parse.urlencode(data).encode() if data else None
     req = urllib.request.Request(url, data=body, headers={
@@ -82,7 +91,12 @@ def http(url: str, data: dict | None = None, timeout: int = 20) -> str:
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read().decode("utf-8", errors="replace")
+                text = r.read().decode("utf-8", errors="replace")
+            if "cgv.vn" in url and is_blocked(text):
+                raise BlockedError("CGV đang hiện trang chống bot/CAPTCHA — không đọc được lịch")
+            return text
+        except BlockedError:
+            raise  # bị chặn thì không thử dồn dập thêm
         except Exception as e:  # mạng chập chờn -> thử lại
             if attempt == 2:
                 raise
@@ -92,14 +106,17 @@ def http(url: str, data: dict | None = None, timeout: int = 20) -> str:
 
 
 # --------------------------------------------------- tìm mã phim (booking) --
-def find_movie_codes(extra_urls: list[str], title_re: str) -> dict[str, str]:
-    """Trả về {movie_code: title}. Mã chỉ xuất hiện khi CGV đã mở nút 'Mua vé'."""
+def find_movie_codes(extra_urls: list[str], title_re: str, scan_listings: bool = True) -> dict[str, str]:
+    """Trả về {movie_code: title}. Mã chỉ xuất hiện khi CGV đã mở nút 'Mua vé'.
+    Nếu bị chặn bot -> ném BlockedError (KHÔNG được hiểu nhầm thành 'chưa mở bán')."""
     pattern = re.compile(title_re, re.I)
     urls = list(dict.fromkeys(MOVIE_URLS + extra_urls))
     # Quét danh sách phim để bắt các trang phụ (suất chiếu sớm, bản lồng tiếng...)
-    for lst in LISTING_URLS:
+    for lst in (LISTING_URLS if scan_listings else []):
         try:
             page = http(lst)
+        except BlockedError:
+            raise
         except Exception as e:
             print(f"  ! không đọc được {lst}: {e}", file=sys.stderr)
             continue
@@ -109,11 +126,7 @@ def find_movie_codes(extra_urls: list[str], title_re: str) -> dict[str, str]:
 
     codes: dict[str, str] = {}
     for u in urls:
-        try:
-            page = http(u)
-        except Exception as e:
-            print(f"  ! không đọc được {u}: {e}", file=sys.stderr)
-            continue
+        page = http(u)  # lỗi trang phim chính phải nổi lên, không được nuốt
         m = re.search(r'var productname = "\d+_([^"]*)"', page)
         title = html.unescape(m.group(1)) if m else u
         for code in re.findall(r"Quickbooking\('(\d+)'\)", page):

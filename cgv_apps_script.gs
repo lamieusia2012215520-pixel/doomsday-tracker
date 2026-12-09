@@ -25,6 +25,19 @@ function setup() {
   checkCGV();
 }
 
+/** Thử nhanh: máy chủ Google có vào được CGV không (xem kết quả ở Execution log). */
+function testCGV() {
+  const t0 = Date.now();
+  try {
+    const r = UrlFetchApp.fetch(MOVIE_URL, { headers: { 'User-Agent': UA }, muteHttpExceptions: true });
+    const t = r.getContentText();
+    console.log('KET QUA: HTTP ' + r.getResponseCode() + ' | dai ' + t.length + ' | bi chan: ' + blocked_(t) +
+                ' | co trang phim: ' + (t.indexOf('var productname') >= 0) + ' | ' + (Date.now() - t0) + 'ms');
+  } catch (e) {
+    console.log('KET QUA: LOI ' + String(e) + ' | ' + (Date.now() - t0) + 'ms');
+  }
+}
+
 function teardown() {
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
 }

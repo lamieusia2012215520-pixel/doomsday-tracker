@@ -77,8 +77,11 @@ class BlockedError(RuntimeError):
 
 
 def is_blocked(text: str) -> bool:
+    """Trang chặn thật của CGV không có <title>; trang thường cũng nhúng script TSPD nên không dựa vào đó."""
+    if "testing whether you are a human" in text[:20000]:
+        return True
     head = text[:4000]
-    return ("TSPD" in head or "bobcmn" in head or "testing whether you are a human" in text[:20000])
+    return ("TSPD" in head or "bobcmn" in head) and "<title" not in text[:20000].lower()
 
 
 def http(url: str, data: dict | None = None, timeout: int = 20) -> str:

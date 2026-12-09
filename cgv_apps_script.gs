@@ -174,8 +174,10 @@ function get_(url) {
 }
 
 function blocked_(t) {
+  // Trang chặn thật không có <title>; trang thường cũng nhúng script TSPD nên không dựa vào đó.
+  if (t.slice(0, 20000).indexOf('testing whether you are a human') >= 0) return true;
   const h = t.slice(0, 4000);
-  return h.indexOf('TSPD') >= 0 || h.indexOf('bobcmn') >= 0 || t.slice(0, 20000).indexOf('testing whether you are a human') >= 0;
+  return (h.indexOf('TSPD') >= 0 || h.indexOf('bobcmn') >= 0) && t.slice(0, 20000).toLowerCase().indexOf('<title') < 0;
 }
 
 function vnDate_(plus) {

@@ -143,6 +143,22 @@ def diff(old: dict, new: dict, today: str) -> dict:
     return {"added": added, "removed": removed, "new_dates": new_dates, "new_fmts": new_fmts}
 
 
+def confirm_removals(old: dict, snap: dict, state: dict, key: str, scanned=None) -> dict:
+    """Suất biến mất phải vắng mặt 2 lượt liên tiếp mới coi là huỷ — tránh báo động giả khi trang
+    trục trặc trả thiếu dữ liệu 1 lần (rồi lượt sau lại báo 'suất mới').
+    scanned: hàm (entry) -> bool, cho biết entry có thuộc phần được quét lượt này không (None = tất cả)."""
+    pend, new_pend = state.get(key, {}), {}
+    for k, v in old.items():
+        if k in snap or (scanned is not None and not scanned(v)):
+            continue
+        c = pend.get(k, 0) + 1
+        if c < 2:
+            snap[k] = v          # giữ lại thêm 1 lượt để xác nhận
+            new_pend[k] = c
+    state[key] = new_pend
+    return snap
+
+
 def describe(ch: dict) -> str:
     lines = []
     if ch["new_dates"]:
@@ -343,10 +359,11 @@ def momo_fetch(gx: "Galaxy", url: str, from_date: str, title_word: str = "avenge
         if title_word not in (page.title() + page.inner_text("h1")).lower():
             raise RuntimeError("Trang MoMo không phải trang phim Doomsday — có thể đổi địa chỉ")
         sec = page.locator("#phimLichChieu")
+        page.mouse.wheel(0, 3000)               # khung lịch chiếu có thể chỉ hiện khi cuộn tới
         try:
-            sec.wait_for(timeout=8000)
+            sec.wait_for(timeout=15000)
         except Exception:
-            return None, {}
+            return None, {}                     # trang chưa có khung Lịch chiếu = chưa mở bán trên MoMo
         sec.scroll_into_view_if_needed(timeout=15000)
         if wait_for(lambda q, d: True, 30000) is None:
             raise RuntimeError("MoMo có mục Lịch chiếu nhưng không tải được dữ liệu")
@@ -387,18 +404,65 @@ def momo_fetch(gx: "Galaxy", url: str, from_date: str, title_word: str = "avenge
         ctx.close()
 
 
+def momo_find_pages(gx: "Galaxy", slug_regex: str) -> list[str]:
+    """Quét danh sách phim MoMo, trả mọi trang phim có slug khớp (vd trang suất chiếu sớm riêng)."""
+    gx._ensure()
+    ctx = gx.browser.new_context(locale="vi-VN", timezone_id="Asia/Ho_Chi_Minh")
+    try:
+        page = ctx.new_page()
+        page.goto("https://www.momo.vn/cinema", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
+        html_text = page.content()
+    finally:
+        ctx.close()
+    rx = re.compile(slug_regex, re.I)
+    slugs = set(re.findall(r'href="(?:https://www\.momo\.vn)?/cinema/([a-z0-9-]+-\d+)"', html_text))
+    if len(slugs) < 10:
+        raise RuntimeError(f"danh sách phim MoMo quá ít ({len(slugs)})")
+    return sorted(f"https://www.momo.vn/cinema/{sl}" for sl in slugs if rx.search(sl))
+
+
 def check_cgv_momo(cfg: dict, state: dict, gx: "Galaxy") -> list[tuple]:
     alerts = []
     today = now_vn().date().isoformat()
     keys = [cgv.fold(k) for k in cfg["cgv_site_keywords"]]
-    days, data = momo_fetch(gx, cfg.get("momo_film_url", MOMO_FILM_URL), cfg.get("momo_from", "2026-12-15"),
-                            cfg.get("momo_title_word", "avengers"))
-    state["momo_has_schedule"] = days is not None
-    if days is None:
+    main_url = cfg.get("momo_film_url", MOMO_FILM_URL)
+    runs = state["momo_runs"] = state.get("momo_runs", 0) + 1
+    if runs % 10 == 1 and "momo_film_url" not in cfg:        # ~10 phút/lần tìm trang Doomsday mới
+        try:
+            found = momo_find_pages(gx, cfg.get("momo_slug_regex", r"doomsday|ngay-tan-the"))
+            extra = sorted(set(found) - {main_url} - set(state.get("momo_urls", [])))
+            if extra:
+                log(f"  MoMo: thấy thêm trang Doomsday: {extra}")
+            state["momo_urls"] = sorted(set(state.get("momo_urls", [])) | set(found) - {main_url})
+        except Exception as e:
+            log(f"  MoMo: không quét được danh sách phim ({e}) — bỏ qua lượt này")
+    urls = [main_url] + [u for u in state.get("momo_urls", []) if u != main_url]
+    pages = []                    # (url, days, data)
+    for u in urls:
+        try:
+            days_u, data_u = momo_fetch(gx, u, cfg.get("momo_from", "2026-12-15"),
+                                        cfg.get("momo_title_word", "avengers"))
+        except Exception:
+            if u == main_url:
+                raise
+            log(f"  MoMo: trang phụ {u} lỗi lượt này")
+            continue
+        pages.append((u, days_u, data_u))
+    days = sorted({d for _, du, _ in pages if du for d in du})
+    has = any(du is not None for _, du, _ in pages)
+    state["momo_has_schedule"] = has
+    if not has:
         return alerts   # MoMo chưa mở mục Lịch chiếu cho Doomsday
+    scanned_pairs = {(u, d) for u, du, dat in pages if du is not None for d in dat}
+    data = {}
+    for u, du, dat in pages:
+        for d, js in (dat or {}).items():
+            data.setdefault(d, []).append((u, js))
     old = state.get("cgvmomo_snap", {})
-    snap = {k: v for k, v in old.items() if v["date"] not in data}
-    for d, js in data.items():
+    in_scan = lambda v: (v.get("src", main_url), v["date"]) in scanned_pairs
+    snap = {k: v for k, v in old.items() if not in_scan(v)}
+    for d, src, js in ((d, src, js) for d, lst in data.items() for src, js in lst):
         for cin in ((js.get("Data") or {}).get("Cinemas") or {}).get("Items") or []:
             if not any(k in cgv.fold(cin.get("Name", "")) for k in keys):
                 continue
@@ -409,8 +473,10 @@ def check_cgv_momo(cfg: dict, state: dict, gx: "Galaxy") -> list[tuple]:
                         continue
                     snap[str(s["Id"])] = {"date": d, "time": st[11:16], "fmt": s.get("ScreenName") or "?",
                                           "seats": f"{s.get('RemainingSeats')}/{s.get('TotalSeats')}",
-                                          "url": "https://www.momo.vn" + (s.get("ShowTimeLink") or "")}
-    chains = sorted({c.get("Name", "") for js in data.values()
+                                          "url": "https://www.momo.vn" + (s.get("ShowTimeLink") or ""),
+                                          "src": src}
+    snap = confirm_removals(old, snap, state, "momo_pending_rm", in_scan)
+    chains = sorted({c.get("Name", "") for lst in data.values() for _, js in lst
                      for c in (js.get("Data") or {}).get("Cineplexs") or []} - {""})
     if not state.get("momo_open_notified"):
         state["momo_open_notified"] = True
@@ -495,7 +561,9 @@ def check_galaxy(cfg: dict, state: dict, gx: Galaxy) -> list[tuple]:
     keys = [cgv.fold(k) for k in cfg["galaxy_cinema_keywords"]]
     snap = {s["id"]: {"date": s["showDate"], "time": s["showTime"], "fmt": s["movieFormat"]}
             for s in doom if any(k in cgv.fold(s["cinema"]["name"]) for k in keys)}
-    ch = diff(state.get("galaxy_snap", {}), snap, now_vn().date().isoformat())
+    old = state.get("galaxy_snap", {})
+    snap = confirm_removals(old, snap, state, "galaxy_pending_rm")
+    ch = diff(old, snap, now_vn().date().isoformat())
     if ch["added"] or ch["removed"]:
         alerts.append(("🎬 " + title_for("Galaxy Sala", ch), describe(ch), cfg["galaxy_book_url"],
                        "urgent" if ch["added"] else "normal"))

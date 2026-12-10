@@ -303,7 +303,8 @@ def check_cgv_moveek(cfg: dict, state: dict) -> list[tuple]:
 # ------------------------------------------------------- CGV qua MoMo (cloud) ---
 # MoMo bán vé CGV, hiện 14 ngày tới, có số ghế trống & mã suất trùng với CGV. Trang MoMo tự gọi API
 # (có mã ký riêng) nên ta mở trang bằng trình duyệt thật và bấm như người dùng:
-# vị trí = Vạn Hạnh Mall -> "Gần bạn" -> lọc "CGV" -> CGV Sư Vạn Hạnh luôn đứng đầu -> bấm từng ngày.
+# vị trí = Vạn Hạnh Mall -> "Gần bạn" (xếp theo khoảng cách, nên rạp có suất gần nhất -> CGV Sư Vạn Hạnh
+# luôn ở đầu nếu có suất) -> bấm từng ngày. KHÔNG lọc theo chuỗi rạp: nút "CGV" chỉ hiện khi CGV đã có suất.
 MOMO_FILM_URL = "https://www.momo.vn/cinema/avengers-doomsday-24853"
 VAN_HANH_GPS = {"latitude": 10.7706, "longitude": 106.6696}
 
@@ -322,13 +323,17 @@ def momo_fetch(gx: "Galaxy", url: str, from_date: str, title_word: str = "avenge
             except Exception:
                 pass
 
+    def qdate(q: dict, days: list) -> str:
+        d = (q.get("Date") or "")[:10]
+        return d or (days[0] if days else "")      # không gửi ngày = ngày đang chọn mặc định (ngày đầu)
+
     def wait_for(pred, timeout_ms=20000):
         for _ in range(timeout_ms // 250):
             for req, data in reversed(got):
-                if pred(req):
+                if pred(req, data):
                     return data
             page.wait_for_timeout(250)
-        raise RuntimeError("MoMo không trả dữ liệu lịch chiếu kịp")
+        return None
 
     try:
         page = ctx.new_page()
@@ -343,28 +348,40 @@ def momo_fetch(gx: "Galaxy", url: str, from_date: str, title_word: str = "avenge
         except Exception:
             return None, {}
         sec.scroll_into_view_if_needed(timeout=15000)
-        wait_for(lambda q: True, 30000)
+        if wait_for(lambda q, d: True, 30000) is None:
+            raise RuntimeError("MoMo có mục Lịch chiếu nhưng không tải được dữ liệu")
         sec.get_by_text("Gần bạn", exact=True).first.click(timeout=15000)
-        wait_for(lambda q: q.get("Lat"))
-        sec.get_by_text("CGV", exact=True).first.click(timeout=15000)
-        first = wait_for(lambda q: q.get("Lat") and q.get("Cineplex") == 6)
-        days = [d[:10] for d in (first.get("Data") or {}).get("ShowTimes") or []]
-        out = {}
-        if days:
-            out[days[0]] = first   # ngày đang chọn mặc định = ngày đầu
+        near = wait_for(lambda q, d: q.get("Lat"))
+        if near is None:
+            raise RuntimeError("MoMo không trả dữ liệu sau khi chọn 'Gần bạn'")
+        days = [d[:10] for d in (near.get("Data") or {}).get("ShowTimes") or []]
         slides = sec.locator(".swiper-slide div.cursor-pointer")
         texts = [t.replace("\n", " ").strip() for t in slides.all_inner_texts()]
+        out, failed = {}, []
         for d in days:
-            if d < from_date or d in out:
+            if d < from_date:
                 continue
-            day_no = str(int(d[8:10]))
-            idx = next((i for i, t in enumerate(texts)
-                        if re.fullmatch(rf"(hôm nay|thứ \d|chủ nhật)\s*{day_no}", t, re.I)), None)
-            if idx is None:
-                continue
-            slides.nth(idx).dispatch_event("click")
-            out[d] = wait_for(lambda q, d=d: q.get("Date") == d and q.get("Cineplex") == 6 and q.get("Lat"))
-            page.wait_for_timeout(400)
+            pred = lambda q, js, d=d: q.get("Lat") and qdate(q, days) == d
+            data = wait_for(pred, 0)            # đã có sẵn (vd ngày MoMo tự chọn) -> khỏi bấm
+            if data is None:
+                day_no = str(int(d[8:10]))
+                idx = next((i for i, t in enumerate(texts)
+                            if re.fullmatch(rf"(hôm nay|thứ \d|chủ nhật)\s*{day_no}", t, re.I)), None)
+                if idx is None:
+                    failed.append(d)
+                    continue
+                slides.nth(idx).dispatch_event("click")
+                data = wait_for(pred, 15000)
+            if data is None:
+                failed.append(d)
+            else:
+                out[d] = data
+            page.wait_for_timeout(300)
+        wanted = [d for d in days if d >= from_date]
+        if wanted and not out:
+            raise RuntimeError(f"MoMo không tải được ngày nào ({', '.join(failed)})")
+        if failed:
+            log(f"  MoMo: bỏ qua các ngày tải không kịp: {', '.join(failed)}")
         return days, out
     finally:
         ctx.close()
@@ -393,12 +410,21 @@ def check_cgv_momo(cfg: dict, state: dict, gx: "Galaxy") -> list[tuple]:
                     snap[str(s["Id"])] = {"date": d, "time": st[11:16], "fmt": s.get("ScreenName") or "?",
                                           "seats": f"{s.get('RemainingSeats')}/{s.get('TotalSeats')}",
                                           "url": "https://www.momo.vn" + (s.get("ShowTimeLink") or "")}
+    chains = sorted({c.get("Name", "") for js in data.values()
+                     for c in (js.get("Data") or {}).get("Cineplexs") or []} - {""})
     if not state.get("momo_open_notified"):
         state["momo_open_notified"] = True
-        alerts.append(("🚨 MoMo ĐÃ MỞ LỊCH CHIẾU DOOMSDAY!",
-                       "MoMo vừa hiện mục Lịch chiếu cho Avengers: Doomsday. "
-                       + (f"CGV Vạn Hạnh đã có {len(snap)} suất." if snap else "CGV Vạn Hạnh chưa có suất — đang theo dõi tiếp."),
-                       MOMO_FILM_URL, "urgent"))
+        alerts.append(("ℹ️ MoMo đã mở lịch chiếu Doomsday (" + (", ".join(chains) or "?") + ")",
+                       "Trên MoMo, Doomsday đã có suất ở: " + (", ".join(chains) or "?") + ". "
+                       + (f"CGV Vạn Hạnh đã có {len(snap)} suất." if snap
+                          else "CGV Vạn Hạnh CHƯA có suất — mình vẫn theo dõi tiếp, có là báo ngay."),
+                       MOMO_FILM_URL, "normal"))
+    new_chains = [c for c in chains if c not in state.get("momo_chains", []) and state.get("momo_chains")]
+    if new_chains:
+        alerts.append(("ℹ️ MoMo: thêm chuỗi rạp mở bán Doomsday: " + ", ".join(new_chains),
+                       "Chuỗi rạp có suất Doomsday trên MoMo hiện gồm: " + ", ".join(chains),
+                       MOMO_FILM_URL, "urgent" if any("CGV" in c for c in new_chains) else "normal"))
+    state["momo_chains"] = sorted(set(state.get("momo_chains", [])) | set(chains))
     ch = diff(old, snap, today)
     if ch["added"] or ch["removed"]:
         body = describe(ch)
